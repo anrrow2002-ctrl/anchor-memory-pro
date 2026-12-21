@@ -1,5 +1,5 @@
 const UNKNOWN_RE = /^(?:未明|未知|不详|无法判断|暂无|无)$/i;
-const FLASHBACK_RE = /(回忆|梦境|幻觉|设想|假设|转述|过去|此前|曾经|当年|记忆中|flashback|dream)/i;
+const FLASHBACK_RE = /(回忆|梦境|幻觉|设想|假设|转述|回到过去|当年往事|记忆中|flashback|dream)/i;
 const FORWARD_RE = /(次日|翌日|第二天|隔天|翌晨|当晚|几天后|数周后|后来|随后|之后|(?:\d+|[一二两三四五六七八九十两]+)\s*(?:天|日|周|星期|个月|月)后|一周后|一个月后)/i;
 
 const DAYPARTS = [

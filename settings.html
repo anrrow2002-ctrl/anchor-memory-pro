@@ -21,9 +21,9 @@
       <div class="am-tabs">
         <button class="am-tab active" data-tab="dashboard">总览</button>
         <button class="am-tab" data-tab="summaries">逐楼摘要</button>
-        <button class="am-tab" data-tab="timeline">剧情时间线</button>
+        <button class="am-tab" data-tab="timeline">事件脉络</button>
         <button class="am-tab" data-tab="state">人物与物品</button>
-        <button class="am-tab" data-tab="recall">本次注入</button>
+        <button class="am-tab" data-tab="recall">注入详情</button>
         <button class="am-tab" data-tab="settings">设置</button>
         <button id="am_toggle_advanced_tabs" class="am-tab am-more-tab" type="button" aria-expanded="false">更多</button>
         <button class="am-tab am-advanced-tab" data-tab="archive">转档与备份</button>
@@ -32,20 +32,37 @@
       </div>
 
       <section class="am-tab-panel active" data-panel="dashboard">
-        <div class="am-memory-flow" aria-label="记忆层级">
-          <button type="button" data-am-nav="summaries"><b>逐楼摘要</b><small>每回合的事实</small></button><span>→</span>
-          <button type="button" data-am-nav="timeline"><b>分段锚点</b><small>一段完整事件</small></button><span>→</span>
-          <button type="button" data-am-nav="timeline"><b>累计历史</b><small>长期剧情主线</small></button>
+        <div id="am_last_error_card" class="am-note am-warning-text" hidden></div>
+        <div class="am-story-grid">
+          <div class="am-story-box">
+            <small id="am_story_scene">当前场景</small>
+            <h3 id="am_story_title">正在读取剧情</h3>
+            <p id="am_story_guide"></p>
+            <div class="am-story-tools"><button type="button" data-am-nav="timeline">看事件脉络</button><button type="button" id="am_open_api_settings">API 设置</button></div>
+          </div>
+          <div class="am-story-box">
+            <small>下一轮记忆预览</small>
+            <h3 id="am_story_usage"></h3>
+            <progress id="am_story_bar" aria-label="记忆预算用量"></progress>
+            <div class="am-story-tools"><button type="button" data-am-limit="1600">精简</button><button type="button" data-am-limit="2800">均衡</button><button type="button" data-am-limit="4400">详细</button></div>
+            <small id="am_story_caption"></small>
+          </div>
         </div>
+        <div class="am-story-box">
+          <div class="am-story-foot"><strong>为什么想起这件事</strong><label><input type="checkbox" id="am_story_toggle">本地检索</label></div>
+          <small>从有效摘要里找相似用词，选中的旧事随本轮发给主模型。分类仅供核对。</small>
+          <div id="am_story_hits"></div>
+        </div>
+        <details class="am-editor"><summary>运行状态与统计</summary>
         <div class="am-hero">
           <div>
             <div class="am-kicker">当前角色记忆</div>
             <div id="am_status" class="am-status"></div>
           </div>
-          <div class="am-actions"><button type="button" data-am-nav="recall">查看本次注入</button><button id="am_open_api_settings">API设置</button></div>
+          <div class="am-actions"><button type="button" data-am-nav="recall">查看本次注入</button></div>
         </div>
 
-        <div id="am_last_error_card" class="am-note am-warning-text" hidden></div>
+
 
         <div class="am-stat-grid">
           <div class="am-stat"><b id="am_stat_godlogs">0</b><span>逐楼摘要</span></div>
@@ -58,6 +75,7 @@
           <div class="am-stat"><b id="am_stat_tokens">0</b><span>记忆估算Token</span></div>
         </div>
 
+        </details>
         <details class="am-editor"><summary>上下文用量</summary>        <div class="am-note" id="am_context_window">
           原文窗口等待下次生成时统计。
         </div></details>
@@ -94,6 +112,18 @@
       </section>
 
       <section class="am-tab-panel" data-panel="timeline">
+        <div class="am-story-box">
+          <h3>事件脉络</h3>
+          <p>输入人物或物品，按楼层串起经过。约定和进展由措辞推断，请查原摘要确认。</p>
+          <div class="am-story-tools">
+            <input id="am_story_search" aria-label="搜索剧情" class="text_pole" type="search" placeholder="搜人物、地点、物品或楼号">
+            <select id="am_story_kind" aria-label="事件类别" class="text_pole"><option value="">全部事件</option><option>长期事实</option><option>约定与线索</option><option>进展</option><option>经历</option></select>
+            <select id="am_story_order" aria-label="事件顺序" class="text_pole"><option value="new">最新在前</option><option value="old">从头看起</option></select>
+          </div>
+          <div id="am_story_feed"></div>
+          <div class="am-story-foot"><button class="am-story-jump" id="am_story_prev">上一页</button><small id="am_story_count"></small><button class="am-story-jump" id="am_story_next">下一页</button></div>
+        </div>
+        <h3>分段与合并记录</h3>
         <div class="am-toolbar">
           <input id="am_timeline_search" class="text_pole" type="text" placeholder="搜索锚点、人物、物品、原话..." />
           <button id="am_refresh_view">刷新</button>
@@ -294,7 +324,7 @@
         <div class="am-panel"><h3>正文来源</h3>
           <label>AI 回复中的正文标签<select id="am_source_tags" class="text_pole"><option value="auto">context 或 content</option><option value="context">仅 context</option><option value="content">仅 content</option><option value="custom">自定义标签</option><option value="plain">无 XML：纯正文回复</option></select></label>
           <label id="am_source_custom_wrap">标签名称（多个用逗号分隔）<input id="am_source_custom" class="text_pole" placeholder="例如 story, narrative" /></label>
-          <p class="am-note">优先提取完整标签内的正文，排除思考内容。第 0 楼开场白没有可用标签正文时，自动直接提取文本；其他楼层仍按所选标签提取。更换标签后，已有摘要保留；有误的楼层请在“逐楼摘要”重跑。</p>
+          <p class="am-note">支持全角、转义、大小写和多段完整标签。缺少闭合标签请先修正原文。第 0 楼纯文本开场白，自动直接提取文本；其他楼层仍按所选标签提取。更换标签后，已有摘要保留；有误的楼层请在“逐楼摘要”重跑。</p>
           <details><summary>检查最近一条回复的正文</summary><button id="am_refresh_source" type="button">刷新检查</button><div id="am_source_status"></div><textarea id="am_source_preview" class="am-preview text_pole" readonly></textarea></details>
         </div>
         <div class="am-section-title">第一步：填写副API</div>
@@ -440,7 +470,7 @@
 
         <label class="checkbox_label">
           <input id="am_use_dynamic_recall" type="checkbox" />
-          旧楼动态召回（高楼层推荐）：分层检索过去的逐楼摘要、道具事件线与酒馆原始正文细节；&lt;abstract&gt; 漏掉的小细节也可由原文 chunk 二级召回。只注入最终命中的少量片段，不会把整段历史打包给主模型
+          额外动态召回（进阶，可与总览的本地检索分开设置）：分层检索过去的逐楼摘要、道具事件线与酒馆原始正文细节；&lt;abstract&gt; 漏掉的小细节也可由原文 chunk 二级召回。只注入最终命中的少量片段，不会把整段历史打包给主模型
         </label>
 
         <label class="checkbox_label">

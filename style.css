@@ -1058,3 +1058,31 @@ body.am-workbench-open {
   .anchor-memory-settings .am-tabs .am-tab { flex:1 0 27%; min-width:0; padding:8px 4px; }
   .anchor-memory-settings .am-tabs .am-more-tab { flex:0 0 100%; min-height:30px; padding:3px; }
 }
+
+/* Reading desk */
+.anchor-memory-settings .am-story-grid {display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+.anchor-memory-settings .am-story-box {padding:16px;border:1px solid var(--SmartThemeBorderColor,#8885);border-radius:14px;min-width:0;overflow-wrap:anywhere}
+.anchor-memory-settings .am-story-box:first-child {background:linear-gradient(145deg,#52b9a220,transparent)}
+.am-story-box h3,.am-story-box p,.am-story-entry p {margin:6px 0 10px;line-height:1.65}
+.am-story-box small,.am-story-entry small {font-size:.86em;opacity:.79;line-height:1.5}
+.am-story-box progress {width:100%;height:8px;accent-color:#49aa98;display:block;margin:10px 0}
+.am-story-tools,.am-story-foot {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.am-story-foot {justify-content:space-between}
+.am-story-tools>* {min-width:0;flex:1 1 0}
+.am-story-tools input[type=search] {flex:2 1 0}
+.anchor-memory-settings .am-story-tools button,.anchor-memory-settings .am-story-jump {padding:8px 10px;background:transparent;color:inherit;border:1px solid #8886;border-radius:9px;cursor:pointer}
+.anchor-memory-settings .am-story-tools button[aria-pressed=true] {background:#286e66;color:white;border-color:#286e66}
+.am-story-hit {margin-top:10px;border-top:1px solid #8884;padding-top:10px}
+.am-story-hit .am-story-jump {margin-right:6px}
+.am-story-entry {position:relative;border-left:2px solid #4a9b8970;margin-left:7px;padding:4px 0 18px 20px;overflow-wrap:anywhere}
+.am-story-entry:before {content:'';position:absolute;left:-6px;top:10px;width:10px;height:10px;border-radius:50%;background:#4a9b89}
+.am-story-entry strong {display:block;margin-top:5px}
+#am_story_feed {margin:14px 0;max-height:52dvh;overflow:auto;overscroll-behavior:contain}
+.anchor-memory-settings .am-story-box label {display:flex;align-items:center;gap:6px;margin:0}
+.anchor-memory-settings #am_story_toggle {width:18px;height:18px;flex:none;accent-color:#328575}
+@media(max-width:680px){
+.anchor-memory-settings .am-story-grid {grid-template-columns:minmax(0,1fr);gap:8px}
+.anchor-memory-settings .am-story-box {padding:12px}
+.am-story-tools input[type=search] {flex:1 0 100%}
+.am-story-tools select {width:45%;min-width:0}
+}

@@ -1,13 +1,22 @@
 import { estimateTextTokens } from './runtime-controls.js';
 
+// Decode wrapper syntax only, padding inside the tag to preserve original offsets.
+export function normalizedMarkup(value) {
+  return String(value || '').replace(/(?:&lt;|＜|<)\s*([/／]?)\s*([a-z][\w.:-]*)([^<>＜＞\n]*?)(?:&gt;|＞|>)/gi,
+    (whole, slash, name, attrs) => {
+      const token = '<'+(slash ? '/' : '')+name+attrs;
+      return token.padEnd(whole.length-1,' ')+'>';
+    }).replace(/<!--[\s\S]*?(?:-->|$)/g, m=>m.replace(/[^\r\n]/g,' '));
+}
+
 // Keep UTF-16 offsets unchanged: stored chunks point into the original message. Cleaning a
 // fragment after slicing cannot remove the tail of a Think block whose opening is in another chunk.
 export function maskNarrativeSource(value, selectWrappers = true) {
-  const source = String(value || '');
+  const source = normalizedMarkup(value);
   return source.split(/(?=【(?:用户输入|AI回复)｜)/).map(part => {
     const blank = text => text.replace(/[^\r\n]/g, ' ');
     let text = part;
-    const tags = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style';
+    const tags = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style|abstract|statusbar';
     text = text.replace(new RegExp(`<(${tags})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), blank);
     text = text.replace(new RegExp(`<(?:${tags})\\b[^>]*>[\\s\\S]*$`, 'gi'), blank);
     // A persisted source may itself start with the tail of a reasoning block.
@@ -84,12 +93,18 @@ export function conciseMemory(value, maxChars = 300) {
 
 export function dedupeMemorySections(sections) {
   const seen = new Set();
-  return sections.map(section => ({ ...section, text: memoryUnits(section.text).filter(unit => {
+  return sections.map(section => ({ ...section, text: (section.id === "story" ? section.text.split("\n") : section.id === "recent" ? section.text.split(/\n+(?=第\d+楼(?:：|（原文）：))/) : memoryUnits(section.text)).filter(unit => {
     // Shared short headings/names are not events; keep them available to each section.
     if (unit.length < 18) return true;
     const key = unit.replace(/[\s*#]/g, '');
     if (seen.has(key)) return false;
-    seen.add(key); return true;
+    seen.add(key);
+    if (section.id === "recent" || section.id === "story") {
+      for (const sentence of memoryUnits(unit)) {
+        if (sentence.length >= 18) seen.add(sentence.replace(/[\s*#]/g, ''));
+      }
+    }
+    return true;
   }).join('\n') }));
 }
 
@@ -99,6 +114,7 @@ export function extractMessageNarrativeSource(value, tags, messageIndex) {
   const selected = extractNarrativeSource(value, tags);
   const body = selected.replace(/^【(?:用户输入|AI回复)｜[^\n]*\n/gm, '');
   if (messageIndex === 0 && tags !== null && !narrativeText(body)) {
+    if (/<\/?(?:context|content)\b/i.test(normalizedMarkup(value))) return selected;
     return maskNarrativeSource(value);
   }
   return selected;
@@ -106,7 +122,7 @@ export function extractMessageNarrativeSource(value, tags, messageIndex) {
 
 // Select only complete configured XML bodies; mask everything else before chunking.
 export function extractNarrativeSource(value, tags = ['context', 'content']) {
-  const source = String(value || '');
+  const source = normalizedMarkup(value);
   if (tags === null) return maskNarrativeSource(source);
   const allowed = tags.filter(tag => /^[a-zA-Z][a-zA-Z0-9_.:-]*$/.test(tag));
   const blank = text => text.replace(/[^\r\n]/g, ' ');
@@ -115,7 +131,7 @@ export function extractNarrativeSource(value, tags = ['context', 'content']) {
     // Player messages are direct input, not model reasoning.
     if (/^【用户输入｜/.test(part)) return maskNarrativeSource(part);
     const chars = blank(part).split('');
-    const tagsToDrop = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style';
+    const tagsToDrop = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style|abstract|statusbar';
     const safe = part.replace(new RegExp('<(' + tagsToDrop + ')\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>', 'gi'), blank).replace(new RegExp('<(?:' + tagsToDrop + ')\\b[^>]*>[\\s\\S]*$', 'gi'), blank);
     const re = new RegExp('<(' + allowed.map(tag => tag.replace(/\./g, '\\.')).join('|') + ')\\b[^>]*>([\\s\\S]*?)<\\/\\1\\s*>', 'gi');
     for (const match of safe.matchAll(re)) {
@@ -127,4 +143,20 @@ export function extractNarrativeSource(value, tags = ['context', 'content']) {
     }
     return chars.join('');
   }).join('');
+}
+
+// Reserve the newest complete floor first, then render chronologically.
+// Keep the floor marker and its evidence together even for multi-sentence summaries.
+export function fitRecentFloors(value, budget) {
+  const [header, ...floors] = String(value).split(/\n+(?=第\d+楼(?:：|（原文）：))/);
+  const kept = [];
+  for (const floor of floors.reverse()) {
+    const trial = [header, floor.trim(), ...kept].join('\n');
+    if (estimateTextTokens(trial) <= budget) kept.unshift(floor.trim());
+    else if (!kept.length) {
+      const first = floor.split(/(?<=[。！？；])/u)[0].trim();
+      if (estimateTextTokens(header+'\n'+first) <= budget) kept.push(first);
+    }
+  }
+  return kept.length ? [header,...kept].join('\n') : '';
 }

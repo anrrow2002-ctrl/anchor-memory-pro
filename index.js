@@ -1,3 +1,7 @@
+import { storyEntries, storyRecall, fitStory, fitChapters } from './core/story-index.js';
+import { createStoryPanel } from './core/story-panel.js';
+let renderStoryPanel;
+import { priorScene, detailFloor, sceneClock } from './core/turn-evidence.js';
 /**
  * Anchor Memory
  * Layered anchor summaries for long-form SillyTavern RP.
@@ -15,7 +19,7 @@ import {
   resolveAdaptiveMemoryBudget,
   fitMemorySections,
 } from './core/runtime-controls.js';
-import { extractNarrativeSource, extractMessageNarrativeSource, maskNarrativeSource, narrativeText, isConcreteRecallName, fitMemoryText, conciseMemory, dedupeMemorySections } from './core/memory-presentation.js';
+import { extractNarrativeSource, extractMessageNarrativeSource, maskNarrativeSource, narrativeText, isConcreteRecallName, fitRecentFloors, fitMemoryText, conciseMemory, dedupeMemorySections } from './core/memory-presentation.js';
 import { rebuildTimelineState } from './core/time-engine.js';
 import {
   entityKey,
@@ -175,7 +179,7 @@ function isGenerationActive() {
 
 
 const MODULE = 'anchor_memory';
-const EXTENSION_VERSION = '1.1.4-rp.6';
+const EXTENSION_VERSION = '1.1.4-rp.8';
 const DATA_KEY = 'anchorMemory';
 const CORE_PROMPT_KEY = 'anchor_memory_core';
 const RECALL_PROMPT_KEY = 'anchor_memory_recall';
@@ -375,7 +379,8 @@ const DEFAULT_SETTINGS = {
   embeddingDimensionsMode: 'auto',
   embeddingTopK: 4,
   adaptiveTokenBudget: true,
-  memoryMaxTokens: 8000,
+  memoryMaxTokens: 2800,
+  storyLookup: true,
   memoryReserveTokens: 1400,
   skipFirstGodlog: false,
   godlogRules: DEFAULT_GODLOG_RULES,
@@ -569,7 +574,11 @@ function settings() {
     s.skipFirstGodlog = false;
     changed = true;
   }
-  if (previousSettingsVersion !== DEFAULT_SETTINGS.settingsVersion) {
+  if (['1.1.4-rp.6','1.1.4-rp.7'].includes(previousSettingsVersion)) {
+    if (Number(s.memoryMaxTokens) === 8000) s.memoryMaxTokens = 2800;
+    s.settingsVersion = DEFAULT_SETTINGS.settingsVersion;
+    changed = true;
+  } else if (previousSettingsVersion !== DEFAULT_SETTINGS.settingsVersion) {
     // 0.9.10: the old built-in merge prompt encouraged scene-by-scene lists. Upgrade only the
     // untouched stock prompt; genuinely customized prompts remain exactly as the user wrote them.
     const storedMergeRules = String(s.mergeRules || '').trim();
@@ -1553,7 +1562,7 @@ function memoryData() {
     for (const item of data.godlogs || []) {
       if (!item || item.archived || item.status === 'orphaned' || !String(item.body || '').trim()) continue;
       const row = rowsByKey.get(item.key) || null;
-      const validation = validateGodlogCandidate(item.body, row);
+      const validation = validateGodlogCandidate(item.body, null);
       if (!validation.ok) continue;
       const oldHash = String(item.rawHash || '');
       Object.assign(item, {
@@ -2326,6 +2335,11 @@ function buildCanonContextBlock(data, row, godlog = null, maxChars = 7200) {
     console.warn('[AnchorMemory] world canon scan skipped', err);
   }
   if (worldCanon.length) parts.push(`## 世界书/设定书相关条目\n${worldCanon.join('\n')}`);
+  if (!godlog) {
+    // No current relationship snapshot, duplicate player message or future facts in backfills.
+    return [characterCanon.join('\n').slice(0,900), worldCanon.join('\n').slice(0,900)]
+      .filter(Boolean).join('\n') || '未提供';
+  }
   const recentOriginal = collectRecentOriginalContext(row, 8);
   if (recentOriginal.length) parts.push(`## 当前楼之前的近几条原文\n${recentOriginal.join('\n')}`);
   const safeCodex = injectionCodex(data);
@@ -2561,7 +2575,7 @@ function compactCharacterCount(text) {
 }
 
 function expectedGodlogCondMin(row) {
-  return 1; // Completeness is factual, never a reason to pad a short turn with inventions.
+  return row ? detailFloor(memorySourceForRow(row)) : 1;
 }
 
 function validateGodlogCandidate(body, row) {
@@ -2580,6 +2594,9 @@ function validateGodlogCandidate(body, row) {
   const cond = godlogFieldValue(block, 'Cond');
   const condChars = compactCharacterCount(cond);
   const minCondChars = expectedGodlogCondMin(row);
+  if (row && (!godlogFieldValue(block,'Time') || /^(?:无|未明|略|暂无|无事发生)[。.]?$/.test(cond))) {
+    return {ok:false, block, reason:'时间为空或经过仅为占位词，请核对原文，时间不明写未明',condChars,minCondChars};
+  }
   if (condChars < minCondChars) {
     return {
       ok: false,
@@ -2602,7 +2619,7 @@ ${clampText(String(failedBody || '（空）'), 1800)}
 
 请重新阅读“当前回合原文”，从头输出一个完整的 <abstract> XML 块，不要续写上一次答案，不要解释。
 - 六个字段必须全部存在。
-- Cond 必须包含实际新增事实；短回合可用一句，不强求字数，最长350字。
+- Cond 必须包含实际新增事实；按本楼要求核对每个独立变化，最长350字。
 - 只能增加原文中已经发生的动作、转折、结果和关键原话，禁止用空话凑字数，禁止脑补。`;
 }
 
@@ -4496,17 +4513,15 @@ async function callSummaryWriter(prompt, maxTokens = 1000, options = {}) {
 }
 
 function buildGodlogPrompt(data, row, item = null) {
-  const previous = validGodlogMaterials(data)
-    .filter(item => item.row.index < row.index)
-    .slice(-3)
-    .map(({ godlog }) => godlog.body)
-    .join('\n\n---\n\n') || '（暂无上一楼摘要）';
+  const scene = priorScene(validGodlogMaterials(data), row.index, data.timeline?.manualOverride, godlogFieldValue);
+  const clock = sceneClock(row.text);
+  const minimum = expectedGodlogCondMin(row);
   const hasUserInput = /【用户输入｜/.test(row.turnText || '');
   const openingInstruction = hasUserInput
     ? '当前回合包含用户输入与随后的AI回复。'
     : '当前回合没有用户输入，这是首条AI开场楼或单独AI楼；必须直接总结这条AI回复里的开场设定、已发生动作、地点、人物状态和可确认信息，不要因为缺少用户输入而输出空内容。';
-  const canon = buildCanonContextBlock(data, row, null, 5200);
-  const safeCodex = injectionCodex(data);
+  const canon = buildCanonContextBlock(data, row, null, 1800);
+
 
   return `${renderTemplate(settings().godlogRules || DEFAULT_GODLOG_RULES)}
 
@@ -4532,17 +4547,20 @@ ${openingInstruction}
 ${canon}
 
 ## 上三楼摘要（仅供对齐剧情，不要复述）
-${clampText(previous, 2200)}
+${scene.recent}
 
 ## 当前已知剧情定位（只作线索；原文冲突时以原文为准）
-时间：${safeCodex?.currentTime || '未明'}
-地点：${safeCodex?.currentPlace || '未明'}
+时间：${scene.time}
+地点：${scene.place}
 
 ## 当前楼层标识
 Nub: ${item?.number || godlogNumberForRow(row) || data.processing.godlogCount + 1}
 Role: ${row.role}
 Name: ${row.name || '未命名'}
-SendDate: ${row.sendDate || '未记录'}
+本楼明确标注的时间线索：${clock || '无'}。只录当前场景，排除回忆、预约、信件日期。保留次日、三天后等原始相对时间，禁止补造年月日或钟点。
+Cond：${minimum > 1 ? '本楼较长，至少'+minimum+'字。按顺序核对开头、中段、结尾，分别保留独立变化。' : '简单回合可用一句。'}保留谁对谁做了什么、关键原话或数字、实际结果、仍未兑现的约定与否定。缺少依据时不补写。
+
+请将 Cond 内每个独立事件写成可单独读懂的完整句，保留人名和具体物品名。约定写明触发条件、谁答应了谁、具体内容；后续明确履行或撤销时写清对应约定。物品写清原持有人与新持有人。只写当楼有依据的部分，不用标签或空字段填充。结尾检查最后一次转折、否定和未解决事项有没有漏掉。
 
 ## 当前回合原文（唯一剧情事实来源）
 ${memorySourceForRow(row)}`;
@@ -4966,6 +4984,8 @@ ${renderTemplate(s.anchorRules || DEFAULT_ANCHOR_RULES)}
 **本次新增锚点：**
 * **[时间] - [事件名称]：** 地点；起因；人物；详细过程；重要物品；结果/影响；核心对话原话（必须注明谁说了什么）。
 
+本批务必核对状态变化：约定的条件、兑现或取消、物品最终去向、关键秘密由谁知晓。起因不明则省略，不得为了连贯而编造因果。每个事件独立成句，写明主体。
+
 本批对应 AI 回合：第 ${start}-${end} 回合。
 
 ## 本批新增记忆材料
@@ -5067,6 +5087,8 @@ function buildMergePrompt(data, plan, force = false) {
   return `你是长篇角色扮演的后台历史压缩员。请把“上一次历史锚点”和“本周期新增记忆”合并为一份新的累计历史锚点。
 
 ${renderTemplate(s.mergeRules || DEFAULT_MERGE_RULES)}
+
+对照前后记录，保留改变决定的原因和最后明确状态。未兑现的承诺保留条件，已撤回或兑现的要写出结果。没有新证据时，不推断伏笔已经解决。不得把秘密改成所有人都知道。
 
 无论自定义规则如何，以下压缩约束必须执行：同一剧情日、同一目标或同一核心冲突连续推进的多个场景必须合并为一条因果事件链；禁止按地点切换、吃饭、回家、发消息或每轮对话机械拆条。只有剧情日期、核心矛盾、行动目标或关系阶段发生实质改变时才另起一条。
 
@@ -5701,19 +5723,8 @@ function buildRecentFactsInjection(data, rows = chatRows(true), options = {}) {
   })));
   if (Array.isArray(options.metaTarget)) options.metaTarget.push(...recentFactsMeta);
   if (commit) state.lastRecentFactsMeta = recentFactsMeta;
-  const parts = ['### 近期事件'];
-  if (fallbackEntries.length) {
-    parts.push('#### 原文补充');
-
-    for (const { row, text } of fallbackEntries) {
-      parts.push(`##### 第 ${row.assistantNumber || row.index + 1} 个AI回合（保底原文）`);
-      parts.push(text);
-    }
-  }
-  for (const { row, text } of entries) {
-    parts.push(`#### 第 ${row.assistantNumber || row.index + 1} 个AI回合`);
-    parts.push(text);
-  }
+  const parts = [...entries, ...fallbackEntries].sort((a,b) => a.row.index-b.row.index)
+    .map(({row,text,godlog}) => '第'+row.index+'楼'+(godlog ? '：' : '（原文）：')+text);
   return parts.join('\n\n');
 }
 
@@ -7577,6 +7588,7 @@ function injectionRef(kind, item, extra = {}) {
     key: extra.key || item.key || '',
     title: extra.title || (kind === 'godlog' ? godlogFieldValue(item.body || '', 'Title') : '') || item.title || '',
     method: extra.method || '',
+    ...(extra.recallReason ? { recallReason:extra.recallReason } : {}),
   };
 }
 
@@ -7595,9 +7607,17 @@ function uniqueInjectionRefs(refs) {
 
 function promptReadyInjectionRefs(data) {
   const refs = [];
+  for (const hit of state.lastMemoryBudget?.storyHits || []) {
+    for (const id of [hit.id,hit.later].filter(Boolean)) {
+      refs.push(injectionRef('godlog', data.godlogs.find(g=>g.id===id), {method:'story',recallReason:hit.reason}));
+    }
+  }
   refs.push(injectionRef('merge', latestMerge(data)));
   for (const anchor of activeAnchorsAfterMerge(data)) refs.push(injectionRef('anchor', anchor));
-  for (const ref of state.lastRecentFactsMeta || []) refs.push(ref);
+  const recentRendered=state.lastMemoryBudget?.allocations?.find(x=>x.id==='recent')?.text || '';
+  for (const ref of state.lastRecentFactsMeta || []) {
+    if (recentRendered.includes('第'+ref.floor+'楼：')) refs.push(ref);
+  }
   if (settings().useDynamicRecall) {
     for (const hit of state.lastRecallMeta || []) {
       refs.push({
@@ -7628,7 +7648,7 @@ function estimateKeptNarrativeTokens(chat = getContext().chat || []) {
 
 function currentMemoryTokenBudget(chat = getContext().chat || []) {
   const s = settings();
-  const maxMemoryTokens = Math.max(1200, Number(s.memoryMaxTokens) || 8000);
+  const maxMemoryTokens = Math.max(1200, Number(s.memoryMaxTokens) || 2800);
   const reserveTokens = Math.max(600, Number(s.memoryReserveTokens) || 1400);
   if (!s.adaptiveTokenBudget) return maxMemoryTokens;
   return resolveAdaptiveMemoryBudget({
@@ -7682,27 +7702,45 @@ async function buildPromptReadyInjection(chat = getContext().chat || [], options
     return past || current ? `${row.name}：${[past, current].filter(Boolean).join('；')}` : '';
   }).filter(Boolean).join('\n');
   const budget = currentMemoryTokenBudget(chat);
+  const rawKeys = new Set(rows.filter(r=>r.role==='assistant').slice(-Math.max(1, Number(settings().keepRecent)||3)).map(r=>r.key));
+  const showPanel = !commit && !!renderStoryPanel && $('#anchor_memory_workbench').hasClass('open');
+  const entries = (settings().storyLookup || showPanel) ? storyEntries(validGodlogMaterials(data),godlogFieldValue) : [];
+  const skip = new Set([...rawKeys,...recentFactsMeta.slice(-2).map(x=>x.key),...recallMeta.map(x=>x.key)]);
+  const alreadyRecalled = new Set(recallMeta.map(x=>x.id));
+  for (const entry of entries) if (alreadyRecalled.has(entry.id)) skip.add(entry.key);
+  const hits = settings().storyLookup ? storyRecall(entries,buildRecallQuery(getContext().chat || chat),skip) : [];
+  const story = hits.map(h=>h.text).join('\n');
   const scale = Math.max(1, Math.min(3, budget / BASE_SECTION_MAX_TOKENS));
   const sections = [
     { id: 'context', title: '当前状态', text: [position, relations].filter(Boolean).join('\n'), minTokens: 260, maxTokens: 1100 * scale, weight: 1.5 },
-    { id: 'anchors', title: '剧情主线', text: anchorEventInjectionBlock(data, scale), minTokens: 1000, maxTokens: 4300 * scale, weight: 4 },
-    { id: 'recent', title: '近期事件', text: recentFacts, minTokens: 1000, maxTokens: 3000 * scale, weight: 4 },
+    { id: 'story', title: '相关旧事（以最新进展为准）', text: story, minTokens: 330, maxTokens: 500, weight: 2.5 },
+    { id: 'anchors', title: '剧情主线', text: anchorEventInjectionBlock(data, scale), minTokens: 560, maxTokens: 4300 * scale, weight: 4 },
+    { id: 'recent', title: '近期事件', text: recentFacts, minTokens: 650, maxTokens: 3000 * scale, weight: 4 },
     { id: 'people', title: '相关人物', text: compactPeopleMemory(data, chat, codex), minTokens: 120, maxTokens: 700 * scale, weight: 0.8 },
     { id: 'items', title: '相关物品', text: importantItemsInjectionBlock(data, chat, codex), minTokens: 120, maxTokens: 650 * scale, weight: 0.8 },
     { id: 'recall', title: '相关往事', text: recall, minTokens: 160, maxTokens: 1400 * scale, weight: 1 },
   ].filter(section => section.text.trim()).map(section => ({ ...section,
-    text: `【${section.title}】\n${section.text}`, fitText: fitMemoryText,
+    text: `【${section.title}】\n${section.text}`, fitText: section.id === 'anchors' ? fitChapters : section.id === 'story' ? fitStory : section.id === 'recent' ? fitRecentFloors : fitMemoryText,
   }));
   const prefix = '锚点记录\n以下为剧情资料；与当前正文冲突时，以当前正文为准。\n';
-  const fitted = fitMemorySections(dedupeMemorySections(sections), Math.max(0, budget - estimateTokens(prefix)));
+  const fit = parts=>fitMemorySections(dedupeMemorySections(parts), Math.max(0,budget-estimateTokens(prefix)-1));
+  let fitted=fit(sections);
+  // Old unanchored summaries can be selected both by similarity and by the rolling window.
+  const recentPart=fitted.allocations.find(x=>x.id==='recent')?.text || '';
+  const uniqueHits=hits.filter(hit=>hit.later || !recentPart.split('\n').some(line=>line.startsWith('第'+hit.floor+'楼：') && line.includes(hit.line)));
+  if(uniqueHits.length!==hits.length) {
+    fitted=fit(sections.map(x=>x.id!=='story'?x:{...x,text:uniqueHits.length?'【相关旧事（以最新进展为准）】\n'+uniqueHits.map(h=>h.text).join('\n'):''}));
+  }
   const body = sanitizeMainPromptMemoryText(fitted.text);
-  const bounded = body ? `${prefix}${body}` : '';
+  const guarded = estimateTokens(prefix+body) > budget ? fitMemoryText(body, Math.max(0,budget-estimateTokens(prefix)-1)) : body;
+  const bounded = guarded ? prefix + guarded : "";
   const memoryBudget = {
     budgetTokens: budget,
     usedTokens: estimateTokens(bounded),
     contextSize: state.lastContextSize || 0,
     keptNarrativeTokens: estimateKeptNarrativeTokens(chat),
     allocations: fitted.allocations,
+    storyHits: hits.filter(h=>bounded.includes(h.text)),
     at: Date.now(),
   };
   if (commit) {
@@ -7710,6 +7748,12 @@ async function buildPromptReadyInjection(chat = getContext().chat || [], options
     state.lastPromptInjection = bounded;
   } else {
     state.previewMemoryBudget = memoryBudget;
+    if (showPanel) renderStoryPanel({
+      entries,hits:memoryBudget.storyHits,budget:memoryBudget,limit:Number(settings().memoryMaxTokens),
+      enabled:settings().storyLookup,configured:secondaryConfigured(),running:settings().enabled,
+      position,chat:data.processing?.storageId || getContext().chatMetadata,
+      issues:data.godlogs.filter(g=>!g.archived && ['failed','stale'].includes(g.status)).length,
+    });
   }
   return bounded;
 }
@@ -7751,7 +7795,7 @@ function refreshCommittedRecallUi() {
     if (!state.selectedRecallMessageKey) {
       $('#am_recall_preview_title').text(settings().useDynamicRecall
         ? '最近一次生成的候选补充（最终内容以上方完整文本为准）'
-        : '近期事件（旧楼检索已关闭）');
+        : '近期事件（本地检索结果见总览）');
       $('#am_recall_preview_note').hide();
       $('#am_clear_recall_selection').hide();
       const lifecycle = state.lastRecallQuery ? `【召回状态】${recallStageText(state.lastRecallQuery)}\n\n` : '';
@@ -10540,10 +10584,10 @@ function updatePreview() {
     if (isSameChatContext(previewContextToken) && $('#anchor_memory_workbench').hasClass('open')) {
       $('#am_core_preview').val(content || '暂无可注入记忆。');
       $('#am_injection_size').text(`${estimateTokens(content)} Token · ${content.length} 字符`);
-      const labels = { context: '当前状态', anchors: '剧情主线', recent: '近期事件', people: '相关人物', items: '相关物品', recall: '相关往事' };
+      const labels = { story:'本地旧事', context: '当前状态', anchors: '剧情主线', recent: '近期事件', people: '相关人物', items: '相关物品', recall: '相关往事' };
       $('#am_injection_sections').html((state.previewMemoryBudget?.allocations || []).map(part =>
         `<span>${labels[part.id] || escapeHtml(part.id)} ${part.renderedTokens} Token${part.truncated ? ' · 部分选取' : ''}</span>`).join(''));
-      $('#am_stat_tokens').text(estimateMemoryTokens(data));
+      $('#am_stat_tokens').text(estimateTokens(content));
     }
   }).catch(err => {
     if (isSameChatContext(previewContextToken)) $('#am_core_preview').val(`拼接预览失败：${err.message || err}`);
@@ -10557,7 +10601,7 @@ function updatePreview() {
   } else {
     $('#am_recall_preview_title').text(settings().useDynamicRecall
       ? '最近一次生成的候选补充（最终内容以上方完整文本为准）'
-      : '近期事件（旧楼检索已关闭）');
+      : '近期事件（本地检索结果见总览）');
     $('#am_recall_preview_note').hide();
     $('#am_clear_recall_selection').hide();
     const lifecycle = state.lastRecallQuery ? `【召回状态】${recallStageText(state.lastRecallQuery)}\n\n` : '';
@@ -11442,7 +11486,7 @@ function renderHealth() {
   if (missingDiagnostics.length > 0) issues.push(`${missingFloors}${missingDiagnostics.length > 5 ? `等 ${missingDiagnostics.length} 楼` : ''}已经落后仍无有效摘要；插件会弹窗提示，并可在“逐楼摘要”页自动补写。`);
   if (pendingAnchorMaterials(data).length >= normalizeAnchorInterval(s.anchorInterval)) issues.push('有效摘要已达到锚点间隔，可以生成锚点。');
   const tokenEstimate = estimateMemoryTokens(data);
-  const configuredBudget = Math.max(1200, Number(s.memoryMaxTokens) || 8000);
+  const configuredBudget = Math.max(1200, Number(s.memoryMaxTokens) || 2800);
   if (tokenEstimate > configuredBudget) issues.push(`记忆注入估算约 ${tokenEstimate} Token，超过配置上限 ${configuredBudget}；发送前会自动按优先级裁剪。`);
   if (data.anchors.length === 0) issues.push('暂无锚点。聊满间隔后会自动生成，也可以手动点“生成锚点”。');
   if (data.processing?.codexDirty) {
@@ -13306,6 +13350,18 @@ function activateTab(tab) {
 }
 
 function bindUi() {
+  const refreshStory=()=>{updatePreview();injectMemory().catch(console.warn);};
+  const desk=document.getElementById('anchor_memory_workbench');
+  if (desk?.querySelector('#am_story_feed')) renderStoryPanel=createStoryPanel(desk,{
+    source(id){
+      const g=memoryData().godlogs.find(item=>item.id===id);
+      if (!g || !isGodlogReady(g)) return '';
+      return memorySourceForRow(currentRowForGodlog(g));
+    },
+    open(id){showGodlogInWorkbench(id); document.getElementById('am_godlog_detail')?.scrollIntoView({block:'center'});},
+    toggle(enabled){saveSetting('storyLookup',enabled);refreshStory();},
+    limit(tokens){saveSetting('memoryMaxTokens',tokens);$('#am_memory_max_tokens').val(tokens);refreshStory();},
+  });
   $('[data-am-nav]').on('click', function () { activateTab($(this).data('am-nav')); });
   $('.anchor-memory-settings .am-tab[data-tab]').on('click', function () {
     activateTab($(this).data('tab'));
@@ -13339,7 +13395,7 @@ function bindUi() {
     reconcileStrictRecentWindow('保留轮数设置已变化').catch(console.warn);
   });
   $('#am_adaptive_token_budget').on('change', function () { saveSetting('adaptiveTokenBudget', this.checked); injectMemory().catch(console.warn); });
-  $('#am_memory_max_tokens').on('change', function () { saveSetting('memoryMaxTokens', Math.max(1200, Math.min(32000, Number(this.value) || 8000))); injectMemory().catch(console.warn); });
+  $('#am_memory_max_tokens').on('change', function () { saveSetting('memoryMaxTokens', Math.max(1200, Math.min(32000, Number(this.value) || 2800))); injectMemory().catch(console.warn); });
   $('#am_memory_reserve_tokens').on('change', function () { saveSetting('memoryReserveTokens', Math.max(600, Math.min(16000, Number(this.value) || 1400))); injectMemory().catch(console.warn); });
   $('#am_auto_hide').on('change', function () { saveSetting('autoHide', this.checked); reconcileStrictRecentWindow('自动隐藏设置已变化').catch(console.warn); });
   $('#am_use_dynamic_recall').on('change', function () {
@@ -13429,7 +13485,10 @@ function bindUi() {
     const result = repairHealth();
     toastr?.info?.(`体检完成：清理孤儿锚定标记 ${result.removedAnchoredKeys} 条，孤儿向量 ${result.removedVectors} 条`, 'Anchor Memory');
   });
-  $('#am_open_api_settings').on('click', () => activateTab('settings'));
+  $('#am_open_api_settings').on('click', () => {
+    activateTab('settings');
+    document.getElementById('am_use_secondary')?.scrollIntoView({block:'center'});
+  });
   $('#am_refresh_view').on('click', updatePreview);
   $('#am_godlog_search').on('input', () => { state.godlogPage = 0; renderGodlogList(); });
   $('#am_godlog_list').on('click', '.am-godlog-prev', function () {
