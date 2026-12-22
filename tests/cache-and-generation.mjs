@@ -56,7 +56,7 @@ test('saved depth settings, including rp.3 tail settings, migrate to depth four'
     const r = runtime();
     r.host.extensionSettings.anchor_memory = { settingsVersion: version, injectionDepth: depth };
     assert.equal(r.run('settings().injectionDepth'), 4);
-    assert.equal(r.host.extensionSettings.anchor_memory.settingsVersion, '1.1.4-rp.8');
+    assert.equal(r.host.extensionSettings.anchor_memory.settingsVersion, '1.1.4-rp.9');
   }
   assert.equal(runtime().run('settings().injectionDepth'), 4);
 });

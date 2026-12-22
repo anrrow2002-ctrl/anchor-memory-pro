@@ -1,7 +1,9 @@
+import {inspectFloor, blockedSource} from './core/source-check.js';
+import {storyClock,resolveClock} from './core/story-clock.js';
 import { storyEntries, storyRecall, fitStory, fitChapters } from './core/story-index.js';
 import { createStoryPanel } from './core/story-panel.js';
 let renderStoryPanel;
-import { priorScene, detailFloor, sceneClock } from './core/turn-evidence.js';
+import { priorScene, detailFloor } from './core/turn-evidence.js';
 /**
  * Anchor Memory
  * Layered anchor summaries for long-form SillyTavern RP.
@@ -179,7 +181,7 @@ function isGenerationActive() {
 
 
 const MODULE = 'anchor_memory';
-const EXTENSION_VERSION = '1.1.4-rp.8';
+const EXTENSION_VERSION = '1.1.4-rp.9';
 const DATA_KEY = 'anchorMemory';
 const CORE_PROMPT_KEY = 'anchor_memory_core';
 const RECALL_PROMPT_KEY = 'anchor_memory_recall';
@@ -574,8 +576,8 @@ function settings() {
     s.skipFirstGodlog = false;
     changed = true;
   }
-  if (['1.1.4-rp.6','1.1.4-rp.7'].includes(previousSettingsVersion)) {
-    if (Number(s.memoryMaxTokens) === 8000) s.memoryMaxTokens = 2800;
+  if (['1.1.4-rp.6','1.1.4-rp.7','1.1.4-rp.8'].includes(previousSettingsVersion)) {
+    if (previousSettingsVersion !== '1.1.4-rp.8' && Number(s.memoryMaxTokens) === 8000) s.memoryMaxTokens = 2800;
     s.settingsVersion = DEFAULT_SETTINGS.settingsVersion;
     changed = true;
   } else if (previousSettingsVersion !== DEFAULT_SETTINGS.settingsVersion) {
@@ -2297,9 +2299,9 @@ function memorySourceForRow(row, masked = false) {
 function refreshSourcePreview() {
   const messages = getContext().chat || [];
   const latest = [...messages].reverse().find(m => m && !m.is_user && !m.is_system && !m.is_hidden);
-  const text = narrativeText(extractMessageNarrativeSource(latest?.mes || '', selectedNarrativeTags(), messages.indexOf(latest)));
-  $('#am_source_preview').val(text);
-  $('#am_source_status').text(text ? `提取到 ${text.length} 字正文` : '未找到正文：请检查标签名称与回复内容。');
+  const result=inspectFloor(cleanText(latest?.mes || ''),selectedNarrativeTags(),messages.indexOf(latest));
+  $('#am_source_preview').val(result.text);
+  $('#am_source_status').text(latest ? result.note : '暂无可检查的回复。');
   $('#am_source_custom_wrap').toggle(settings().narrativeTags === 'custom');
 }
 
@@ -2579,7 +2581,13 @@ function expectedGodlogCondMin(row) {
 }
 
 function validateGodlogCandidate(body, row) {
-  const block = normalizeGodlogBlock(body);
+  let block = normalizeGodlogBlock(body);
+  if (block && row?.text && /<Time>[\s\S]*?<\/Time>/i.test(block)) {
+    const evidence=storyClock(row.text,selectedNarrativeTags(),row.index);
+    const old=godlogFieldValue(block,'Time');
+    const next=resolveClock(evidence,old);
+    if (next && next!==old) block=replaceGodlogField(block,'Time',next);
+  }
   if (!block) return { ok: false, block: '', reason: '副API没有返回摘要正文', condChars: 0, minCondChars: expectedGodlogCondMin(row) };
   const missing = GODLOG_FIELD_NAMES.filter(tag => !new RegExp(String.raw`<${tag}>[\s\S]*?<\/${tag}>`, 'i').test(block));
   if (missing.length > 0) {
@@ -2975,6 +2983,7 @@ function isGodlogMissingOrStale(data, row) {
   const item = godlogForRow(data, row);
   if (!item) return true;
   if (item.status === 'failed') {
+    if (blockedSource(item,row,narrativeSourceSignature())) return false;
     const s = settings();
     return !!(secondaryConfigured(s) && (item.retryCount || 0) < 3);
   }
@@ -3179,7 +3188,7 @@ function syntheticGodlogId(row) {
 function rowFromSyntheticGodlogId(id) {
   const value = String(id || '');
   if (!value.startsWith('am_missing_godlog_')) return null;
-  return chatRows(false).find(row => syntheticGodlogId(row) === value) || null;
+  return chatRows(true).find(row => syntheticGodlogId(row) === value) || null;
 }
 
 function godlogListEntries(data) {
@@ -3922,6 +3931,26 @@ function ensureTimelineState(data) {
   return data.timeline;
 }
 
+// Read-through only: never rewrite a stored summary or mark derived indexes dirty.
+const inferredTimeViews=new WeakMap();
+function timedView(item,row) {
+  if (!item?.body || item.archived || item.editedAt || item.status!=='ready' || item.stale) return item;
+  if (!row || item.sourceMismatch || isReplacementSource(row) || item.rawHash!==row.rawHash) return item;
+  const old=inferredTimeViews.get(item);
+  if (old?.body===item.body && old.hash===row?.rawHash && old.tags===narrativeSourceSignature()) return old.view;
+  let view=item;
+  if (row?.text
+      && /<Time>\s*(?:未明|未知|不详|无法判断|暂无|无|未提及)?\s*<\/Time>/i.test(item.body)) {
+    const hint=storyClock(row.text,selectedNarrativeTags(),row.index);
+    if (hint.end) view={...item,body:replaceGodlogField(item.body,'Time',hint.end)};
+  }
+  inferredTimeViews.set(item,{body:item.body,hash:row?.rawHash,tags:narrativeSourceSignature(),view});
+  return view;
+}
+function sceneMaterials(data){
+  return validGodlogMaterials(data).map(m=>({...m,godlog:timedView(m.godlog,m.row)}));
+}
+
 function refreshTimelineFromGodlogs(data) {
   const timeline = ensureTimelineState(data);
   const manual = timeline.manualOverride && typeof timeline.manualOverride === 'object' ? timeline.manualOverride : null;
@@ -3933,7 +3962,7 @@ function refreshTimelineFromGodlogs(data) {
     .map(item => ({
       key: item.key || '',
       floor: Number(item.floor ?? -1),
-      time: godlogFieldValue(item.body, 'Time'),
+      time: godlogFieldValue(timedView(item,currentRowForGodlog(item)).body, 'Time'),
       title: godlogFieldValue(item.body, 'Title'),
       body: godlogFieldValue(item.body, 'Cond'),
     }));
@@ -4513,8 +4542,9 @@ async function callSummaryWriter(prompt, maxTokens = 1000, options = {}) {
 }
 
 function buildGodlogPrompt(data, row, item = null) {
-  const scene = priorScene(validGodlogMaterials(data), row.index, data.timeline?.manualOverride, godlogFieldValue);
-  const clock = sceneClock(row.text);
+  const scene = priorScene(sceneMaterials(data), row.index, data.timeline?.manualOverride, godlogFieldValue);
+  const timing = storyClock(row.text,selectedNarrativeTags(),row.index);
+  const clock = timing.start && timing.start!==timing.end ? timing.start+' → '+timing.end : timing.end;
   const minimum = expectedGodlogCondMin(row);
   const hasUserInput = /【用户输入｜/.test(row.turnText || '');
   const openingInstruction = hasUserInput
@@ -4557,6 +4587,7 @@ ${scene.recent}
 Nub: ${item?.number || godlogNumberForRow(row) || data.processing.godlogCount + 1}
 Role: ${row.role}
 Name: ${row.name || '未命名'}
+章节 Time 是场景起始时间，正文中带发件人的短信时间只代表该消息。Time 填本楼最后明确的当前剧情时间，起止变化写入 Cond。不要把回忆、明日安排写成当前时间。
 本楼明确标注的时间线索：${clock || '无'}。只录当前场景，排除回忆、预约、信件日期。保留次日、三天后等原始相对时间，禁止补造年月日或钟点。
 Cond：${minimum > 1 ? '本楼较长，至少'+minimum+'字。按顺序核对开头、中段、结尾，分别保留独立变化。' : '简单回合可用一句。'}保留谁对谁做了什么、关键原话或数字、实际结果、仍未兑现的约定与否定。缺少依据时不补写。
 
@@ -5706,7 +5737,7 @@ function buildRecentFactsInjection(data, rows = chatRows(true), options = {}) {
     ? Math.max(150, Math.min(420, Math.floor(readyTotalBudget / readyCandidates.length)))
     : 0;
   const entries = readyCandidates
-    .map(({ row, godlog }) => ({ row, godlog, text: compactGodlogMemoryText(godlog.body || '', perReadyBudget) }))
+    .map(({ row, godlog }) => ({ row, godlog, text: compactGodlogMemoryText(timedView(godlog,row).body || '', perReadyBudget) }))
     .filter(entry => entry.text);
   const perMissingBudget = missing.length
     ? Math.max(240, Math.floor(MISSING_RAW_FALLBACK_TOTAL_CHAR_BUDGET / missing.length))
@@ -7704,7 +7735,7 @@ async function buildPromptReadyInjection(chat = getContext().chat || [], options
   const budget = currentMemoryTokenBudget(chat);
   const rawKeys = new Set(rows.filter(r=>r.role==='assistant').slice(-Math.max(1, Number(settings().keepRecent)||3)).map(r=>r.key));
   const showPanel = !commit && !!renderStoryPanel && $('#anchor_memory_workbench').hasClass('open');
-  const entries = (settings().storyLookup || showPanel) ? storyEntries(validGodlogMaterials(data),godlogFieldValue) : [];
+  const entries = (settings().storyLookup || showPanel) ? storyEntries(sceneMaterials(data),godlogFieldValue) : [];
   const skip = new Set([...rawKeys,...recentFactsMeta.slice(-2).map(x=>x.key),...recallMeta.map(x=>x.key)]);
   const alreadyRecalled = new Set(recallMeta.map(x=>x.id));
   for (const entry of entries) if (alreadyRecalled.has(entry.id)) skip.add(entry.key);
@@ -8880,6 +8911,7 @@ function clearAllSummaryRuntimeTasks() {
 }
 
 function summaryErrorIsNonRetryable(error) {
+  if (error?.code==='AM_SOURCE_EMPTY' || /未发送副 API|未找到所选 XML 正文/.test(String(error?.message||error))) return true;
   if (error?.code === 'AM_REQUEST_CANCELLED') return true;
   const text = String(error?.message || error || '');
   return /(?:地址或密钥未配置|逐楼摘要需要先配置并启用副API|副API模型为空|Secondary API (?:400|401|403|404)|invalid\s*(?:api[-_ ]?)?key|unauthori[sz]ed|forbidden|authentication failed|鉴权失败|认证失败)/i.test(text);
@@ -9072,6 +9104,7 @@ async function generateGodlogForRowUnlocked(row, force = false) {
     return isSameChatContext(contextToken);
   }
   if (!force && existing?.status === 'failed') {
+    if (blockedSource(existing,row,narrativeSourceSignature())) return false;
     const s = settings();
     const canRetry = !!(secondaryConfigured(s) && (existing.retryCount || 0) < 3);
     if (!canRetry) return false;
@@ -9113,8 +9146,9 @@ async function generateGodlogForRowUnlocked(row, force = false) {
 
   let summaryCommitted = false;
   try {
-    const aiSource = narrativeText(extractMessageNarrativeSource(row.text || '', selectedNarrativeTags(), row.index));
-    if (!aiSource) throw new Error(row.index === 0 ? '第 0 楼未找到可提取的正文。' : '未找到所选 XML 正文；请在设置中检查正文标签。');
+    const check=inspectFloor(row.text,selectedNarrativeTags(),row.index);
+    if (!check.text) throw Object.assign(new Error(check.note),{code:'AM_SOURCE_EMPTY'});
+    delete item.sourceBlock;
     const basePrompt = buildGodlogPrompt(data, row, item);
     let body = '';
     if (item.pendingGeneratedBody && item.pendingGeneratedRawHash === sourceHash && item.pendingSourceSelection === selectionSignature) {
@@ -9272,6 +9306,10 @@ async function generateGodlogForRowUnlocked(row, force = false) {
       return true;
     }
     const nonRetryable = summaryErrorIsNonRetryable(err);
+    if (err.code==='AM_SOURCE_EMPTY' && !replacingCompleted) {
+      item.sourceBlock={hash:sourceHash,tags:selectionSignature};
+      item.rerunPending=false;
+    }
     if (replacingCompleted) {
       const retryCount = (item.rerunRetryCount || 0) + 1;
       const willRetry = !nonRetryable && retryCount < 3;
@@ -9288,7 +9326,7 @@ async function generateGodlogForRowUnlocked(row, force = false) {
       if (willRetry) scheduleGodlogAutoRetry(row, true, retryCount, err);
       return false;
     }
-    const retryCount = (item.retryCount || 0) + 1;
+    const retryCount = err.code==='AM_SOURCE_EMPTY' ? 0 : (item.retryCount || 0) + 1;
     const willRetry = !nonRetryable && retryCount < 3;
     Object.assign(item, {
       status: willRetry ? 'pending' : 'failed',
@@ -9308,7 +9346,7 @@ async function generateGodlogForRowUnlocked(row, force = false) {
     saveMemory();
     if (willRetry) {
       scheduleGodlogAutoRetry(row, force, retryCount, err);
-    } else {
+    } else if (err.code!=='AM_SOURCE_EMPTY') {
       const raw = rawRecallItem(row);
       refreshItemEventTimeline(data, { row });
       if (raw.body) ensureRecallVectorsForRow(data, row, null, raw).catch(embedErr => console.warn('[AnchorMemory] raw detail fallback embedding failed', embedErr));
@@ -10749,7 +10787,8 @@ function renderGodlogList() {
     </div>
   `);
 
-  for (const { item, synthetic } of pageEntries) {
+  for (const { item:stored, synthetic } of pageEntries) {
+    const item=synthetic ? stored : timedView(stored,currentRowForGodlog(stored));
     const displayText = item.body ? plainGodlogText(item.body) : (item.error || '等待生成。');
     const excerpt = displayText;
     const readable = item.body ? [['Title', '事件'], ['Time', '时间'], ['Pln', '地点'], ['Per', '人物'], ['Cond', '经过与结果']].map(([tag, label]) => { const value = godlogFieldValue(item.body, tag); return value ? `<div class="am-reading-field"><span>${label}</span><div>${escapeHtml(value)}</div></div>` : ''; }).join('') : escapeHtml(displayText);
@@ -10823,7 +10862,7 @@ function messageGodlogBody(item, row) {
       }
     }
     const prefix = notices.length > 0 ? `${notices.join('\n')}\n` : '';
-    return `${prefix}${plainGodlogText(item.body)}`;
+    return `${prefix}${plainGodlogText(timedView(item,row).body)}`;
   }
   if (item.rerunQueued) return item.error || '正文仍在生成或尚未稳定；手动重跑已排队，稳定后会自动执行。';
   if (item.retryScheduledAt && item.retryScheduledAt > Date.now()) return item.error || '摘要请求失败，已安排自动重试。';
@@ -11709,12 +11748,9 @@ async function rerunSelectedGodlog() {
     toastr?.warning?.('归档摘要没有当前楼层原文，不能重跑；可以手动编辑后保存。', 'Anchor Memory');
     return;
   }
-  const row = chatRows(false).find(item => item.key === found.item.key);
+  const row = chatRows(true).find(item => item.key === found.item.key);
   if (!row) {
-    forgetGodlogItem(found.data, found.item, '原楼层已删除，无法重跑');
-    saveMemory();
-    updatePreview();
-    toastr?.warning?.('原楼层已删除，已清理对应摘要', 'Anchor Memory');
+    toastr?.warning?.('暂未定位到原楼，已保留旧记录。请刷新后重试。', 'Anchor Memory');
     return;
   }
   if (isSummaryRowBusy(row) || state.forcedSummaryReruns.has(row.key)) {
@@ -13512,6 +13548,28 @@ function bindUi() {
     await rerunSelectedGodlog();
   });
   $('#am_save_selected_godlog').on('click', saveSelectedGodlog);
+  $('#am_inspect_floor').on('click', () => {
+    const id=state.selectedGodlogId;
+    const item=findGodlogItem(id)?.item;
+    const row=rowFromSyntheticGodlogId(id) || chatRows(true).find(r=>r.key===item?.key);
+    if (!row || item?.archived) return toastr?.warning?.('先在列表里选中一条当前聊天的摘要。','Anchor Memory');
+    const result=inspectFloor(row.text,selectedNarrativeTags(),row.index);
+    const clock=storyClock(row.text,selectedNarrativeTags(),row.index);
+    const dialog=document.createElement('dialog');
+    dialog.className='am-floor-check';
+    const note=document.createElement('p');
+    note.textContent=result.note.split('请在「逐楼摘要」')[0]+' 剧情时间 '+(clock.end||'未明');
+    const preview=document.createElement('textarea');
+    preview.readOnly=true;
+    preview.value=result.text || '没有安全可提取的正文。可在设置的「正文来源」选择 context 或 content 自动识别，再检查本楼。';
+    const close=document.createElement('button');
+    close.textContent='关闭';
+    close.onclick=()=>dialog.close();
+    dialog.append(note,preview,close);
+    dialog.onclose=()=>dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+  });
   $('#am_rerun_selected_godlog').on('click', rerunSelectedGodlog);
   $('#am_delete_selected_godlog').on('click', deleteSelectedGodlog);
   $('#am_generate_missing_godlogs').on('click', async () => {

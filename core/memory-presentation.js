@@ -6,7 +6,22 @@ export function normalizedMarkup(value) {
     (whole, slash, name, attrs) => {
       const token = '<'+(slash ? '/' : '')+name+attrs;
       return token.padEnd(whole.length-1,' ')+'>';
-    }).replace(/<!--[\s\S]*?(?:-->|$)/g, m=>m.replace(/[^\r\n]/g,' '));
+    }).replace(/<!--[\s\S]*?(?:-->|$)/g, hideSpan)
+      // Remove the entire planning container before parsing the literal examples inside.
+      .replace(/<story_analysis(?=\s|>)[^>]*>[\s\S]*?(?:<\/story_analysis\s*>|$)/gi,hideSpan)
+      .replace(/\x60<\/?(?:content|context|choices|status|statusbar|think|analysis)\s*>\x60/gi,hideSpan);
+}
+
+function hideSpan(value) {
+  return value.replace(/[^\r\n]/g,' ');
+}
+
+function messageLabel(tag) {
+  const attr = key=>tag.match(new RegExp('\\s'+key+'\\s*=\\s*["\\x27]([^"\\x27<>\\r\\n{}]{1,48})["\\x27]','i'))?.[1] || '';
+  const who=attr('alias')||attr('name');
+  const time=attr('time');
+  const label=[who,/^\d{1,2}[:：]\d{2}$/.test(time)?time:''].filter(Boolean).join(' ');
+  return label ? ('【'+label+'】').padEnd(tag.length,' ') : hideSpan(tag);
 }
 
 // Keep UTF-16 offsets unchanged: stored chunks point into the original message. Cleaning a
@@ -15,8 +30,8 @@ export function maskNarrativeSource(value, selectWrappers = true) {
   const source = normalizedMarkup(value);
   return source.split(/(?=【(?:用户输入|AI回复)｜)/).map(part => {
     const blank = text => text.replace(/[^\r\n]/g, ' ');
-    let text = part;
-    const tags = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style|abstract|statusbar';
+    let text = part.replace(/<TM(?=\s|>)[^>\n]*>/gi,messageLabel);
+    const tags = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style|abstract|statusbar|status';
     text = text.replace(new RegExp(`<(${tags})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), blank);
     text = text.replace(new RegExp(`<(?:${tags})\\b[^>]*>[\\s\\S]*$`, 'gi'), blank);
     // A persisted source may itself start with the tail of a reasoning block.
@@ -131,7 +146,7 @@ export function extractNarrativeSource(value, tags = ['context', 'content']) {
     // Player messages are direct input, not model reasoning.
     if (/^【用户输入｜/.test(part)) return maskNarrativeSource(part);
     const chars = blank(part).split('');
-    const tagsToDrop = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style|abstract|statusbar';
+    const tagsToDrop = 'think|analysis|reasoning|reflection|scratchpad|planning|choices|script|style|abstract|statusbar|status';
     const safe = part.replace(new RegExp('<(' + tagsToDrop + ')\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>', 'gi'), blank).replace(new RegExp('<(?:' + tagsToDrop + ')\\b[^>]*>[\\s\\S]*$', 'gi'), blank);
     const re = new RegExp('<(' + allowed.map(tag => tag.replace(/\./g, '\\.')).join('|') + ')\\b[^>]*>([\\s\\S]*?)<\\/\\1\\s*>', 'gi');
     for (const match of safe.matchAll(re)) {
